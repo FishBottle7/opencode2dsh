@@ -10,6 +10,7 @@ import { platform } from 'node:process'
 import {
   atLeastVersion,
   buildDelegatePayload,
+  DelegateError,
   DelegateSession,
   DELEGATE_PERMISSION_POLICY,
   findOpencodeBinary,
@@ -17,6 +18,7 @@ import {
   OpencodeDelegate,
   seedDelegateAuth,
   sessionPermissionArray,
+  MAX_NO_CONCLUSION_NUDGES,
 } from '../src/adapter/delegate.ts'
 import { toPiContext, type HarnessGenerateOptions } from '../src/adapter/messages.ts'
 
@@ -455,6 +457,55 @@ test('an unexpected (non-rejected) tool part fails the turn: nothing may execute
       (error: unknown) => error instanceof Error && error.message.includes('native tool'),
       'a completed native tool part must fail the turn even alongside text',
     )
+  } finally {
+    await mock.close()
+  }
+})
+
+// --- reasoning-only turns are not conclusions --------------------------------
+
+test('a reasoning-only turn is nudged in the same session until a final answer arrives', async () => {
+  const mock = await mockOpencode()
+  try {
+    let call = 0
+    mock.onMessage(() => {
+      call += 1
+      const parts = call === 1
+        ? [{ type: 'reasoning', text: 'thinking without answering' }]
+        : [{ type: 'text', text: 'here is the final answer' }]
+      return { info: { finish: 'stop', tokens: { input: 1, output: 1 } }, parts }
+    })
+    const session = new DelegateSession(mock.url, 'pw')
+    const turn = await session.completeTurn(buildDelegatePayload(turnOptions, await toPiContext(turnOptions)))
+    assert.equal(call, 2, 'one nudge was sent after the reasoning-only first turn')
+    assert.deepEqual(turn.parts, [{ type: 'text', text: 'here is the final answer' }])
+    assert.equal(turn.finish, 'stop')
+    const nudged = mock.messagesPosted[1]?.body as { parts: Array<{ text: string }> }
+    assert.match(nudged.parts[0]?.text ?? '', /final answer/i, 'the nudge asks for a final answer')
+  } finally {
+    await mock.close()
+  }
+})
+
+test('repeated reasoning-only turns fail honestly with no_conclusion (never a fake stop)', async () => {
+  const mock = await mockOpencode()
+  try {
+    let call = 0
+    mock.onMessage(() => {
+      call += 1
+      return {
+        info: { finish: 'stop', tokens: { input: 1, output: 1 } },
+        parts: [{ type: 'reasoning', text: `still thinking ${call}` }],
+      }
+    })
+    const session = new DelegateSession(mock.url, 'pw')
+    await assert.rejects(
+      async () => session.completeTurn(buildDelegatePayload(turnOptions, await toPiContext(turnOptions))),
+      (error: unknown) => error instanceof DelegateError && error.code === 'no_conclusion',
+      'reasoning alone must not be reported as a successful stop',
+    )
+    assert.equal(call, MAX_NO_CONCLUSION_NUDGES + 1, 'initial turn plus the configured nudges')
+    assert.deepEqual(mock.abortedSessions, ['ses_delegatemock'], 'the unfinished turn is aborted')
   } finally {
     await mock.close()
   }
